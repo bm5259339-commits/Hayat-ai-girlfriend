@@ -1,0 +1,177 @@
+name: Build Android APK & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a public GitHub Release with the built APK"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag (optional on manual dispatch; defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies & build web bundle
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+          npm run build
+
+      - name: Sync web bundle into Android assets
+        run: |
+          mkdir -p android/app/src/main/assets
+          find android/app/src/main/assets -mindepth 1 -delete
+          cp -r dist/. android/app/src/main/assets/
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('1.0.{0}', github.run_number) }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          fi
+
+          mkdir -p build-artifacts
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+            gradle -p android assembleRelease --no-daemon
+            APK_SOURCE=$(find android/app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" | head -n 1)
+          else
+            gradle -p android assembleDebug --no-daemon
+            APK_SOURCE=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          fi
+
+          if [ -z "${APK_SOURCE:-}" ] || [ ! -f "$APK_SOURCE" ]; then
+            echo "Signed installable APK output not found." >&2
+            exit 1
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          cp "$APK_SOURCE" "build-artifacts/hayat-assistant-${SHORT_SHA}.apk"
+          cp "$APK_SOURCE" "build-artifacts/hayat-assistant-latest.apk"
+          (cd build-artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh build-artifacts/
+          cat build-artifacts/SHA256SUMS.txt
+
+      - name: Upload APK Actions artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hayat-android-apk
+          path: |
+            build-artifacts/*.apk
+            build-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish Public GitHub Release APK
+    needs: build-apk
+    permissions:
+      contents: write
+    if: >-
+      github.event_name != 'pull_request' && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        github.ref == 'refs/heads/main' ||
+        github.ref == 'refs/heads/master' ||
+        (github.event_name == 'workflow_dispatch' && inputs.create_release != false)
+      )
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download built APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hayat-android-apk
+          path: release-assets
+
+      - name: Resolve public release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "title=HAYAT Android ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${RELEASE_TAG_INPUT}" ]; then
+            echo "name=${RELEASE_TAG_INPUT}" >> "$GITHUB_OUTPUT"
+            echo "title=HAYAT Android ${RELEASE_TAG_INPUT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=latest" >> "$GITHUB_OUTPUT"
+            echo "title=HAYAT Android (Latest Build)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify release assets exist
+        run: ls -lh release-assets/
+
+      - name: Publish public GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.tag.outputs.title }}
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
